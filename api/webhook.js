@@ -2,6 +2,28 @@ import { GoogleGenAI } from '@google/genai';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
+// Список радиостанций (если какая-то замолчит, достаточно поменять ссылку здесь)
+const RADIO_STATIONS = [
+  {
+    id: 'marusya',
+    name: 'Маруся ФМ',
+    url: 'https://radio-holding.ru:9000/marusya_default',
+    pattern: /(маруся фм|марус[яюи]\s*fm|радио марус[яюи]|(включи|поставь|запусти|давай)\s+(радио\s+)?марус[яюи])/i
+  },
+  {
+    id: 'rusradio',
+    name: 'Русское радио',
+    url: 'https://rusradio.hostingradio.ru/rusradio96.aacp',
+    pattern: /(русское радио|(включи|поставь|запусти|давай)\s+русское)/i
+  },
+  {
+    id: 'vanya',
+    name: 'Радио Ваня',
+    url: 'https://icecast-radiovanya.cdnvideo.ru/radiovanya',
+    pattern: /(радио ван[яюи]|(включи|поставь|запусти|давай)\s+(радио\s+)?ван[яюи])/i
+  }
+];
+
 function cleanForVoice(text) {
   return text
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
@@ -63,20 +85,34 @@ export default async function handler(req, res) {
   }
 
   const start = Date.now();
-  const { request, session, version, state } = req.body || {};
+  const { request, session, version, state, meta } = req.body || {};
+  const prevHistory = Array.isArray(state?.session?.h) ? state.session.h : [];
+
+  // Служебные события от аудиоплеера колонки (чтобы не путать их с речью)
+  if (request?.type && request.type.startsWith('AudioPlayer.')) {
+    if (request.type === 'AudioPlayer.PlaybackFailed') {
+      console.error('AudioPlayer failed:', JSON.stringify(request.error || {}));
+    }
+    return res.status(200).json({
+      response: { end_session: false },
+      session_state: { h: prevHistory },
+      session,
+      version
+    });
+  }
+
   const userText = (request?.original_utterance || '').trim();
   const normalized = userText
     .toLowerCase()
     .replace(/[.,!?—-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const prevHistory = Array.isArray(state?.session?.h) ? state.session.h : [];
 
   try {
     if (!userText || (request?.type === 'SimpleUtterance' && userText.length === 0)) {
       return res.status(200).json({
         response: {
-          text: 'Джарвис на связи, мой Господин. Чем могу помочь?',
+          text: 'Джарвис на связи. Чем могу помочь?',
           end_session: false
         },
         session_state: { h: [] },
@@ -87,7 +123,7 @@ export default async function handler(req, res) {
 
     if (/^(хватит|стоп|выход|пока)$/i.test(normalized)) {
       return res.status(200).json({
-        response: { text: 'До связи, мой Господин.', end_session: true },
+        response: { text: 'До связи.', end_session: true },
         session_state: { h: [] },
         session,
         version
@@ -96,7 +132,66 @@ export default async function handler(req, res) {
 
     if (/^(эй |привет |алло |слушай )?джарви[сз]( ты тут| ты здесь| отзовись| на связи| слушай)?$/i.test(normalized)) {
       return res.status(200).json({
-        response: { text: 'Сейчас, мой Господин.', end_session: false },
+        response: { text: 'Сейчас, слушаю.', end_session: false },
+        session_state: { h: prevHistory },
+        session,
+        version
+      });
+    }
+
+    // Остановка радио
+    if (/((выключи|останови|убери|стоп|пауза).*(радио|музык|плеер)|^(пауза|выключи радио|останови радио)$)/i.test(normalized)) {
+      return res.status(200).json({
+        response: {
+          text: 'Выключаю радио.',
+          end_session: false,
+          directives: {
+            audio_player: { action: 'Stop' }
+          }
+        },
+        session_state: { h: prevHistory },
+        session,
+        version
+      });
+    }
+
+    // Запуск радиостанций
+    const station = RADIO_STATIONS.find((s) => s.pattern.test(normalized));
+    if (station) {
+      if (!meta?.interfaces?.audio_player) {
+        return res.status(200).json({
+          response: {
+            text: `Радио ${station.name} можно включить только на колонке с аудиоплеером.`,
+            end_session: false
+          },
+          session_state: { h: prevHistory },
+          session,
+          version
+        });
+      }
+
+      return res.status(200).json({
+        response: {
+          text: `Включаю ${station.name}.`,
+          should_listen: false,
+          end_session: false,
+          directives: {
+            audio_player: {
+              action: 'Play',
+              item: {
+                stream: {
+                  url: station.url,
+                  offset_ms: 0,
+                  token: station.id
+                },
+                metadata: {
+                  title: station.name,
+                  sub_title: 'Прямой эфир'
+                }
+              }
+            }
+          }
+        },
         session_state: { h: prevHistory },
         session,
         version
@@ -118,7 +213,7 @@ export default async function handler(req, res) {
       : '';
 
     const prompt =
-      `Тебя зовут Джарвис. Ты голосовой помощник в умной колонке, обращайся к пользователю «мой Господин». Сейчас ${nowText} (UTC+5). Отвечай кратко, 1-2 предложениями, обычным разговорным текстом без списков, эмодзи и разметки Markdown.\n` +
+      `Тебя зовут Джарвис. Ты голосовой помощник в умной колонке. Отвечай кратко, 1-2 предложениями, обычным разговорным текстом без списков, эмодзи и разметки Markdown.\n` +
       historyBlock +
       webBlock +
       `Вопрос пользователя: ${userText}`;
@@ -161,8 +256,8 @@ export default async function handler(req, res) {
   } catch (error) {
     console.error('ERR ms:', Date.now() - start, error.message || error);
     const msg = error.message === 'TIMEOUT_EXCEEDED'
-      ? 'Думал слишком долго, мой Господин, повторите вопрос.'
-      : 'Произошла ошибка при обращении к нейросети, мой Господин.';
+      ? 'Думал слишком долго, повторите вопрос.'
+      : 'Произошла ошибка при обращении к нейросети.';
 
     return res.status(200).json({
       response: { text: msg, end_session: false },
