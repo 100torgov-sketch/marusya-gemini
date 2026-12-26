@@ -20,9 +20,12 @@ export default async function handler(req, res) {
     }
 
     const result = await ai.models.generateContent({
-      model: 'gemini-helium',
-      contents: `Отвечай кратко, понятно и по-русски (1-2 предложения для голосовой колонки). Вопрос: ${userText}`
-    });
+  model: 'gemini-helium',
+  contents: `Отвечай максимально кратко (1 предложение для голосовой колонки). Вопрос: ${userText}`,
+  config: {
+    maxOutputTokens: 100
+  }
+});
 
     const answer = result.text || 'Не удалось получить ответ от нейросети.';
 
