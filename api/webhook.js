@@ -88,7 +88,7 @@ export default async function handler(req, res) {
   const { request, session, version, state, meta } = req.body || {};
   const prevHistory = Array.isArray(state?.session?.h) ? state.session.h : [];
 
-  // Служебные события от аудиоплеера колонки (чтобы не путать их с речью)
+  // Служебные события от аудиоплеера колонки
   if (request?.type && request.type.startsWith('AudioPlayer.')) {
     if (request.type === 'AudioPlayer.PlaybackFailed') {
       console.error('AudioPlayer failed:', JSON.stringify(request.error || {}));
@@ -155,25 +155,14 @@ export default async function handler(req, res) {
       });
     }
 
-    // Запуск радиостанций
+    // Запуск радиостанций без блокирующей проверки
     const station = RADIO_STATIONS.find((s) => s.pattern.test(normalized));
     if (station) {
-      if (!meta?.interfaces?.audio_player) {
-        return res.status(200).json({
-          response: {
-            text: `Радио ${station.name} можно включить только на колонке с аудиоплеером.`,
-            end_session: false
-          },
-          session_state: { h: prevHistory },
-          session,
-          version
-        });
-      }
+      console.log('Radio:', station.id, 'interfaces:', JSON.stringify(meta?.interfaces || {}));
 
       return res.status(200).json({
         response: {
           text: `Включаю ${station.name}.`,
-          should_listen: false,
           end_session: false,
           directives: {
             audio_player: {
