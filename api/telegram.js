@@ -36,6 +36,14 @@ const WEATHER_CODES = {
   99: 'сильная гроза с градом'
 };
 
+const WEATHER_STOP_WORDS = new Set([
+  'понедельник', 'вторник', 'среду', 'четверг', 'пятницу', 'субботу', 'воскресенье',
+  'выходные', 'будни', 'утром', 'днем', 'днём', 'вечером', 'ночью',
+  'сегодня', 'завтра', 'послезавтра', 'сейчас', 'ближайшие', 'эту', 'этот', 'этом',
+  'течение', 'целом', 'среднем', 'городе', 'области', 'регионе', 'январе', 'феврале',
+  'марте', 'апреле', 'мае', 'июне', 'июле', 'августе', 'сентябре', 'октябре', 'ноябре', 'декабре'
+]);
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -46,8 +54,34 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   }
 }
 
+function isWeatherQuery(text) {
+  if (!text) return false;
+  const hasWeatherWord = /(погод|температур|градус|осадк|дожд[ья]|снег|мороз|метел|прогноз\s+погод)/i.test(text);
+  const isNonWeather = /(тел[аеу]|су-?вид|духовк|вод[ыеу]|мяс[ао]|процессор|видеокарт|кипени|алкогол|водк|двигател|масл[ае])/i.test(text);
+  return hasWeatherWord && !isNonWeather;
+}
+
+function extractCityFromWeatherQuery(text) {
+  const cleaned = (text || '').replace(/[?!,;()"]/g, ' ').replace(/\s+/g, ' ').trim();
+  const regex = /(?:^|\s)(?:в|во|по)\s+(?:(?:г|гор|город|городе|с|село|селе|п|поселок|посёлок|поселке|посёлке)\.?\s+)?([а-яёa-z][а-яёa-z-]*(?:\s+[а-яёa-z][а-яёa-z-]*)?)/gi;
+
+  let match;
+  while ((match = regex.exec(cleaned)) !== null) {
+    const words = match[1].trim().split(/\s+/);
+    const filtered = [];
+    for (const w of words) {
+      if (WEATHER_STOP_WORDS.has(w.toLowerCase())) break;
+      filtered.push(w);
+    }
+    if (filtered.length > 0) {
+      return filtered.join(' ');
+    }
+  }
+  return '';
+}
+
 function needsSearch(text) {
-  return /(погод|температур|градус|новост|курс|доллар|евро|биткоин|рубл|цена|стоит|сейчас|сегодня|вчера|завтра|последн|свеж|актуальн|найди|поищи|погугли|в интернете|матч|прогноз|пробки|закон|ставка цб)/i.test(text);
+  return /(новост|курс|доллар|евро|биткоин|рубл|цена|стоит|сейчас|сегодня|вчера|завтра|последн|свеж|актуальн|найди|поищи|погугли|в интернете|матч|пробки|закон|ставка цб)/i.test(text);
 }
 
 function extractFirstUrl(text) {
@@ -113,7 +147,6 @@ async function synthesizeSpeech(text) {
   let buffer = Buffer.from(audioPart.inlineData.data, 'base64');
   const mime = (audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
 
-  // Если модель вернула сырой PCM без WAV-заголовка, аккуратно дописываем RIFF-заголовок
   const hasRiffHeader = buffer.length >= 4 && buffer.subarray(0, 4).toString('ascii') === 'RIFF';
   if (!hasRiffHeader && (mime.includes('pcm') || mime.includes('l16') || mime === 'audio/wav')) {
     const rateMatch = mime.match(/rate=(\d+)/);
@@ -187,6 +220,9 @@ async function searchWeb(query) {
   const apiKey = process.env.TAVILY_API_KEY;
   if (!apiKey) return { context: '', sources: [] };
 
+  const todayStr = new Date().toLocaleDateString('ru-RU', { timeZone: 'Asia/Yekaterinburg' });
+  const enrichedQuery = /\b202\d\b/.test(query) ? query : `${query} (${todayStr})`;
+
   try {
     const resp = await fetchWithTimeout(
       'https://api.tavily.com/search',
@@ -198,7 +234,7 @@ async function searchWeb(query) {
         },
         body: JSON.stringify({
           api_key: apiKey,
-          query,
+          query: enrichedQuery,
           search_depth: 'basic',
           max_results: 5,
           include_answer: true
@@ -249,21 +285,38 @@ async function getCbrRates() {
   return lines.join('\n');
 }
 
-async function getWeather(cityName) {
-  const city = (cityName || DEFAULT_CITY).trim();
-  const geoResp = await fetchWithTimeout(
-    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=ru&format=json`,
-    {},
-    5000
-  );
-  if (!geoResp.ok) throw new Error(`Geo HTTP ${geoResp.status}`);
-  const geoData = await geoResp.json();
-  const place = geoData.results?.[0];
-  if (!place) return `Не нашёл город «${city}». Проверьте название и попробуйте ещё раз.`;
+async function geocodeCity(rawCity) {
+  const base = (rawCity || '').trim();
+  if (!base) return null;
+
+  const candidates = [base];
+  if (base.length > 4) candidates.push(base.slice(0, -1));
+  if (base.length > 5) candidates.push(base.slice(0, -2));
+
+  for (const name of candidates) {
+    const geoResp = await fetchWithTimeout(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ru&format=json`,
+      {},
+      5000
+    );
+    if (!geoResp.ok) continue;
+    const geoData = await geoResp.json();
+    if (geoData.results?.[0]) return geoData.results[0];
+  }
+  return null;
+}
+
+async function fetchWeatherBundle(cityName, fallbackToDefault = false) {
+  let place = await geocodeCity(cityName || DEFAULT_CITY);
+  if (!place && fallbackToDefault && cityName) {
+    place = await geocodeCity(DEFAULT_CITY);
+  }
+  if (!place) return null;
 
   const wResp = await fetchWithTimeout(
     `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
       `&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code` +
+      `&hourly=temperature_2m,apparent_temperature,precipitation_probability,wind_speed_10m,weather_code` +
       `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code` +
       `&timezone=auto&forecast_days=3`,
     {},
@@ -274,11 +327,11 @@ async function getWeather(cityName) {
 
   const cur = w.current;
   const curDesc = WEATHER_CODES[cur.weather_code] || 'без особых явлений';
-  const windMs = (cur.wind_speed_10m / 3.6).toFixed(1);
+  const curWind = (cur.wind_speed_10m / 3.6).toFixed(1);
 
-  const lines = [
+  const cardLines = [
     `Погода: ${place.name}${place.country ? `, ${place.country}` : ''}`,
-    `Сейчас: ${Math.round(cur.temperature_2m)}°C (ощущается как ${Math.round(cur.apparent_temperature)}°C), ${curDesc}, ветер ${windMs} м/с.\n`,
+    `Сейчас: ${Math.round(cur.temperature_2m)}°C (ощущается как ${Math.round(cur.apparent_temperature)}°C), ${curDesc}, ветер ${curWind} м/с.\n`,
     'Прогноз на 3 дня:'
   ];
 
@@ -289,10 +342,70 @@ async function getWeather(cityName) {
     const tMax = Math.round(w.daily.temperature_2m_max[i]);
     const rain = w.daily.precipitation_probability_max?.[i] ?? 0;
     const desc = WEATHER_CODES[w.daily.weather_code?.[i]] || '';
-    lines.push(`• ${d}: от ${tMin}° до ${tMax}°C, ${desc}, осадки ${rain}%`);
+    cardLines.push(`• ${d}: от ${tMin}° до ${tMax}°C, ${desc}, осадки ${rain}%`);
   }
 
-  return lines.join('\n');
+  // Детальная сводка по частям суток (утро, день, вечер, ночь) для точных ответов на обычные вопросы
+  const detailedLines = [
+    `Точные метеоданные Open-Meteo для ${place.name}${place.country ? `, ${place.country}` : ''}:`,
+    `Сейчас: ${Math.round(cur.temperature_2m)}°C (ощущается ${Math.round(cur.apparent_temperature)}°C), ${curDesc}, ветер ${curWind} м/с.`
+  ];
+
+  const hTimes = w.hourly?.time || [];
+  const periods = [
+    { label: 'ночь (00-05)', from: 0, to: 5 },
+    { label: 'утро (06-11)', from: 6, to: 11 },
+    { label: 'день (12-17)', from: 12, to: 17 },
+    { label: 'вечер (18-23)', from: 18, to: 23 }
+  ];
+
+  for (let i = 0; i < days.length; i++) {
+    const dayIso = days[i];
+    const dayLabel = i === 0 ? 'Сегодня' : i === 1 ? 'Завтра' : 'Послезавтра';
+    const partsText = [];
+
+    for (const p of periods) {
+      const idxs = [];
+      for (let h = 0; h < hTimes.length; h++) {
+        if (!hTimes[h].startsWith(dayIso)) continue;
+        const hour = parseInt(hTimes[h].slice(11, 13), 10);
+        if (hour >= p.from && hour <= p.to) idxs.push(h);
+      }
+      if (idxs.length === 0) continue;
+
+      const temps = idxs.map((idx) => w.hourly.temperature_2m[idx]);
+      const feels = idxs.map((idx) => w.hourly.apparent_temperature[idx]);
+      const winds = idxs.map((idx) => w.hourly.wind_speed_10m[idx]);
+      const rains = idxs.map((idx) => w.hourly.precipitation_probability?.[idx] ?? 0);
+      const midCode = w.hourly.weather_code?.[idxs[Math.floor(idxs.length / 2)]];
+
+      const tMin = Math.round(Math.min(...temps));
+      const tMax = Math.round(Math.max(...temps));
+      const avgFeel = Math.round(feels.reduce((a, b) => a + b, 0) / feels.length);
+      const avgWind = ((winds.reduce((a, b) => a + b, 0) / winds.length) / 3.6).toFixed(1);
+      const maxRain = Math.max(...rains);
+      const desc = WEATHER_CODES[midCode] || 'без особых явлений';
+
+      partsText.push(
+        `${p.label}: ${tMin === tMax ? `${tMin}°C` : `${tMin}…${tMax}°C`} (ощущ. ${avgFeel}°C), ${desc}, ветер ${avgWind} м/с, осадки ${maxRain}%`
+      );
+    }
+
+    detailedLines.push(`${dayLabel} (${dayIso}): ${partsText.join(' | ')}`);
+  }
+
+  return {
+    cardText: cardLines.join('\n'),
+    detailedContext: detailedLines.join('\n')
+  };
+}
+
+async function getWeather(cityName) {
+  const bundle = await fetchWeatherBundle(cityName || DEFAULT_CITY, false);
+  if (!bundle) {
+    return `Не нашёл город «${cityName}». Проверьте название и попробуйте ещё раз.`;
+  }
+  return bundle.cardText;
 }
 
 async function callTelegram(token, method, payload) {
@@ -430,7 +543,7 @@ async function transcribeVoice(base64Audio, mimeType) {
 const HELP_TEXT = [
   'Джарвис на связи. Что я умею:',
   '',
-  '• Отвечать на любые вопросы (с автопоиском свежих данных в интернете)',
+  '• Отвечать на любые вопросы (с точным прогнозом погоды и автопоиском в интернете)',
   '• Понимать фото и скриншоты (пришлите фото с подписью или без)',
   '• Разбирать документы PDF, TXT, CSV, JSON, HTML и код (до 10 МБ)',
   '• Понимать голосовые сообщения (и отвечать на них сразу с озвучкой)',
@@ -467,7 +580,6 @@ export default async function handler(req, res) {
 
   const chatId = message.chat.id;
 
-  // Опциональная защита: если в Vercel задать ALLOWED_CHAT_ID, бот будет отвечать только вам
   const allowedId = (process.env.ALLOWED_CHAT_ID || '').trim();
   if (allowedId && String(chatId) !== allowedId) {
     await sendText(token, chatId, 'Доступ к этому боту ограничен владельцем.');
@@ -499,7 +611,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // Команда /say — прямая озвучка текста или сообщения из Reply
     if (/^\/say\b/i.test(userText)) {
       const textToRead = userText.replace(/^\/say\b/i, '').trim() || replyText;
       if (!textToRead) {
@@ -552,7 +663,6 @@ export default async function handler(req, res) {
     let wantVoice = false;
     let voicePrefix = '';
 
-    // Если пришло голосовое — расшифровываем и включаем голосовой ответ
     if (attachment?.kind === 'audio') {
       const fileData = await downloadTelegramFile(token, attachment.fileId);
       const transcript = await transcribeVoice(fileData.base64, attachment.mimeType);
@@ -566,7 +676,6 @@ export default async function handler(req, res) {
       attachment = null;
     }
 
-    // Разбор спецкоманд (/voice, /search, /sum, /tr, /deep)
     let mode = 'normal';
     let forceSearch = false;
 
@@ -621,22 +730,39 @@ export default async function handler(req, res) {
       }
     }
 
+    // Автоматический перехват вопросов про погоду через Open-Meteo (в обход Tavily)
+    let weatherContext = '';
+    if (!attachment && !urlContext && !forceSearch && mode !== 'translate' && mode !== 'summary' && isWeatherQuery(userText)) {
+      try {
+        const extractedCity = extractCityFromWeatherQuery(userText);
+        const bundle = await fetchWeatherBundle(extractedCity || DEFAULT_CITY, true);
+        if (bundle) {
+          weatherContext = `${bundle.detailedContext}\n\n`;
+        }
+      } catch (e) {
+        console.error('Auto weather error:', e.message || e);
+      }
+    }
+
     let webData = { context: '', sources: [] };
-    if (forceSearch || (!attachment && !urlContext && mode !== 'translate' && mode !== 'summary' && needsSearch(userText))) {
+    if (
+      forceSearch ||
+      (!attachment && !urlContext && !weatherContext && mode !== 'translate' && mode !== 'summary' && needsSearch(userText))
+    ) {
       webData = await searchWeb(userText);
     }
 
     const nowText = new Date().toLocaleString('ru-RU', { timeZone: 'Asia/Yekaterinburg' });
 
-    let modeInstruction = 'Отвечай по делу, ясно, точно и грамотно.';
+    let modeInstruction = 'Отвечай сразу по делу, без приветствий и представлений («Здравствуйте, я Джарвис» писать не нужно).';
     if (mode === 'summary') {
-      modeInstruction = 'Сделай чёткую, структурированную выжимку главного по пунктам (3-7 пунктов), без воды.';
+      modeInstruction = 'Сделай чёткую, структурированную выжимку главного по пунктам (3-7 пунктов), без воды и приветствий.';
     } else if (mode === 'translate') {
       modeInstruction = 'Выступи как точный переводчик. Если текст на иностранном языке — переведи его на естественный русский. Если текст на русском — переведи на естественный английский. Верни только перевод без лишних вступлений.';
     } else if (mode === 'deep') {
-      modeInstruction = 'Дай глубокий, всесторонний и структурированный разбор: учти нюансы, риски, причинно-следственные связи и практические шаги.';
+      modeInstruction = 'Дай глубокий, всесторонний и структурированный разбор: учти нюансы, риски, причинно-следственные связи и практические шаги. Без лишних приветствий.';
     } else if (wantVoice) {
-      modeInstruction = 'Отвечай кратко и живо (2-4 предложения), удобным разговорным языком для озвучивания вслух.';
+      modeInstruction = 'Отвечай сразу по делу, кратко и живо (2-4 предложения), удобным разговорным языком для озвучивания вслух, без приветствий.';
     }
 
     const defaultTask = attachment?.kind === 'image'
@@ -658,6 +784,7 @@ export default async function handler(req, res) {
       replyBlock +
       fileTextContext +
       urlContext +
+      weatherContext +
       webBlock +
       `Запрос пользователя: ${userText || defaultTask}`;
 
