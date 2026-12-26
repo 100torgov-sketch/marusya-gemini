@@ -26,7 +26,7 @@ export default async function handler(req, res) {
     );
 
     const aiPromise = ai.models.generateContent({
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       contents: `Ответь очень кратко, одним предложением, для голосовой колонки: ${userText}`
     });
 
