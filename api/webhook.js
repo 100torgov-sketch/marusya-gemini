@@ -20,7 +20,7 @@ export default async function handler(req, res) {
     }
 
     const result = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-helium',
       contents: `Отвечай кратко, понятно и по-русски (1-2 предложения для голосовой колонки). Вопрос: ${userText}`
     });
 
