@@ -6,6 +6,10 @@ const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const TTS_VOICE = 'Charon'; // Мужской спокойный голос (можно поменять на Puck, Fenrir, Kore)
 const DEFAULT_CITY = 'Оренбург';
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 МБ
+const OSM_HEADERS = {
+  'User-Agent': 'JarvisTelegramBot/1.0 (personal-assistant)',
+  'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8'
+};
 
 const WEATHER_CODES = {
   0: 'ясно',
@@ -43,6 +47,23 @@ const WEATHER_STOP_WORDS = new Set([
   'течение', 'целом', 'среднем', 'городе', 'области', 'регионе', 'январе', 'феврале',
   'марте', 'апреле', 'мае', 'июне', 'июле', 'августе', 'сентябре', 'октябре', 'ноябре', 'декабре'
 ]);
+
+const NEARBY_CATEGORIES = [
+  { re: /(аптек|лекарств)/i, filter: '["amenity"="pharmacy"]', label: 'Аптека' },
+  { re: /(заправк|азс|бензин)/i, filter: '["amenity"="fuel"]', label: 'АЗС' },
+  { re: /(банкомат|atm)/i, filter: '["amenity"="atm"]', label: 'Банкомат' },
+  { re: /\bбанк/i, filter: '["amenity"="bank"]', label: 'Банк' },
+  { re: /(кофе|кафе|кофейн)/i, filter: '["amenity"~"cafe|fast_food"]', label: 'Кафе' },
+  { re: /(ресторан|поесть|еда|столов|шаурм|пицц)/i, filter: '["amenity"~"restaurant|cafe|fast_food"]', label: 'Поесть' },
+  { re: /(магазин|продукт|супермаркет)/i, filter: '["shop"~"supermarket|convenience"]', label: 'Магазин' },
+  { re: /(больниц|поликлиник|клиник|врач|травмпункт)/i, filter: '["amenity"~"hospital|clinic|doctors"]', label: 'Медицина' },
+  { re: /(парковк|стоянк)/i, filter: '["amenity"="parking"]', label: 'Парковка' },
+  { re: /(почт)/i, filter: '["amenity"="post_office"]', label: 'Почта' },
+  { re: /(отел|гостиниц|хостел|мотел)/i, filter: '["tourism"~"hotel|hostel|motel|guest_house"]', label: 'Отель' },
+  { re: /(автосервис|шиномонтаж|\bсто\b|ремонт\s+авто)/i, filter: '["shop"="car_repair"]', label: 'Автосервис' },
+  { re: /(мойк|автомойк)/i, filter: '["amenity"="car_wash"]', label: 'Автомойка' },
+  { re: /(полиц|гибдд|мвд)/i, filter: '["amenity"="police"]', label: 'Полиция' }
+];
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
@@ -98,6 +119,187 @@ function cleanForTts(text) {
     .trim()
     .slice(0, 1200);
 }
+
+// --- Карты и геолокация ---
+
+function parseCoords(text) {
+  const m = (text || '').trim().match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  const lat = parseFloat(m[1]);
+  const lon = parseFloat(m[2]);
+  if (Number.isNaN(lat) || Number.isNaN(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return null;
+  }
+  return { lat, lon };
+}
+
+function buildPointLinks(lat, lon) {
+  const latF = Number(lat).toFixed(6);
+  const lonF = Number(lon).toFixed(6);
+  return (
+    `Яндекс Карты: https://yandex.ru/maps/?pt=${lonF},${latF}&z=16&l=map\n` +
+    `Google Карты: https://www.google.com/maps/search/?api=1&query=${latF},${lonF}`
+  );
+}
+
+function buildRouteLinks(lat1, lon1, lat2, lon2) {
+  const aLat = Number(lat1).toFixed(6);
+  const aLon = Number(lon1).toFixed(6);
+  const bLat = Number(lat2).toFixed(6);
+  const bLon = Number(lon2).toFixed(6);
+  return (
+    `Яндекс Карты: https://yandex.ru/maps/?rtext=${aLat},${aLon}~${bLat},${bLon}&rtt=auto\n` +
+    `Google Карты: https://www.google.com/maps/dir/?api=1&origin=${aLat},${aLon}&destination=${bLat},${bLon}&travelmode=driving`
+  );
+}
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function formatDistance(meters) {
+  if (meters < 1000) return `${Math.round(meters)} м`;
+  return `${(meters / 1000).toFixed(1)} км`;
+}
+
+function formatDuration(seconds) {
+  const totalMin = Math.max(1, Math.round(seconds / 60));
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours === 0) return `${mins} мин`;
+  if (mins === 0) return `${hours} ч`;
+  return `${hours} ч ${mins} мин`;
+}
+
+async function reverseGeocode(lat, lon) {
+  try {
+    const resp = await fetchWithTimeout(
+      `https://nominatim.openstreetmap.org/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&format=json&accept-language=ru`,
+      { headers: OSM_HEADERS },
+      6000
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data.display_name || null;
+  } catch (e) {
+    console.error('Reverse geocode error:', e.message || e);
+    return null;
+  }
+}
+
+async function geocodeAddress(query) {
+  const coords = parseCoords(query);
+  if (coords) {
+    const address = await reverseGeocode(coords.lat, coords.lon);
+    return {
+      lat: coords.lat,
+      lon: coords.lon,
+      title: `${coords.lat.toFixed(5)}, ${coords.lon.toFixed(5)}`,
+      address: address || 'Точка по координатам'
+    };
+  }
+
+  const resp = await fetchWithTimeout(
+    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=1&accept-language=ru`,
+    { headers: OSM_HEADERS },
+    6000
+  );
+  if (!resp.ok) throw new Error(`Nominatim HTTP ${resp.status}`);
+  const list = await resp.json();
+  const item = list?.[0];
+  if (!item) return null;
+
+  return {
+    lat: parseFloat(item.lat),
+    lon: parseFloat(item.lon),
+    title: item.name || query.slice(0, 60),
+    address: item.display_name || query
+  };
+}
+
+function escapeOverpassRegex(str) {
+  return (str || '').replace(/[\\^$.*+?()[\]{}|"]/g, '\\$&').trim();
+}
+
+async function searchNearbyPlaces(lat, lon, query) {
+  const matched = NEARBY_CATEGORIES.find((c) => c.re.test(query));
+  const fallbackName = escapeOverpassRegex(query);
+  const filter = matched ? matched.filter : `["name"~"${fallbackName}",i]`;
+  const defaultTitle = matched ? matched.label : query;
+
+  const radii = [2500, 6000];
+  for (const radius of radii) {
+    const overpassQuery = `[out:json][timeout:10];nwr${filter}(around:${radius},${lat},${lon});out center 25;`;
+    const resp = await fetchWithTimeout(
+      'https://overpass-api.de/api/interpreter',
+      {
+        method: 'POST',
+        headers: {
+          ...OSM_HEADERS,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: `data=${encodeURIComponent(overpassQuery)}`
+      },
+      10000
+    );
+    if (!resp.ok) throw new Error(`Overpass HTTP ${resp.status}`);
+    const data = await resp.json();
+    const elements = Array.isArray(data.elements) ? data.elements : [];
+
+    const places = [];
+    for (const el of elements) {
+      const pLat = el.lat ?? el.center?.lat;
+      const pLon = el.lon ?? el.center?.lon;
+      if (typeof pLat !== 'number' || typeof pLon !== 'number') continue;
+
+      const tags = el.tags || {};
+      const title = tags.name || tags.brand || tags.operator || defaultTitle;
+      const street = tags['addr:street'] || '';
+      const house = tags['addr:housenumber'] || '';
+      const city = tags['addr:city'] || '';
+      const addrParts = [street && house ? `${street}, ${house}` : street, city].filter(Boolean);
+      const dist = haversineMeters(lat, lon, pLat, pLon);
+
+      places.push({
+        lat: pLat,
+        lon: pLon,
+        title,
+        address: addrParts.join(', ') || `${pLat.toFixed(5)}, ${pLon.toFixed(5)}`,
+        hours: tags.opening_hours || '',
+        distance: dist
+      });
+    }
+
+    if (places.length > 0) {
+      places.sort((a, b) => a.distance - b.distance);
+      return { places: places.slice(0, 4), radius };
+    }
+  }
+
+  return { places: [], radius: 6000 };
+}
+
+async function getDrivingRoute(fromPoint, toPoint) {
+  const url = `https://router.project-osrm.org/route/v1/driving/${fromPoint.lon},${fromPoint.lat};${toPoint.lon},${toPoint.lat}?overview=false`;
+  const resp = await fetchWithTimeout(url, { headers: OSM_HEADERS }, 7000);
+  if (!resp.ok) return null;
+  const data = await resp.json();
+  const route = data.routes?.[0];
+  if (!route) return null;
+  return {
+    distanceMeters: route.distance,
+    durationSeconds: route.duration
+  };
+}
+
+// --- Озвучка (TTS) ---
 
 function wrapPcmAsWav(pcmBuffer, sampleRate = 24000, channels = 1, bitDepth = 16) {
   const byteRate = (sampleRate * channels * bitDepth) / 8;
@@ -178,6 +380,8 @@ async function sendAudioFile(token, chatId, audioBuffer, fileName, mimeType, tit
     throw new Error(`sendAudio failed: ${resp.status}`);
   }
 }
+
+// --- Веб, курсы и погода ---
 
 async function fetchPageText(url) {
   try {
@@ -306,15 +510,9 @@ async function geocodeCity(rawCity) {
   return null;
 }
 
-async function fetchWeatherBundle(cityName, fallbackToDefault = false) {
-  let place = await geocodeCity(cityName || DEFAULT_CITY);
-  if (!place && fallbackToDefault && cityName) {
-    place = await geocodeCity(DEFAULT_CITY);
-  }
-  if (!place) return null;
-
+async function fetchWeatherByCoords(latitude, longitude, label) {
   const wResp = await fetchWithTimeout(
-    `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
+    `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}` +
       `&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code` +
       `&hourly=temperature_2m,apparent_temperature,precipitation_probability,wind_speed_10m,weather_code` +
       `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code` +
@@ -328,10 +526,11 @@ async function fetchWeatherBundle(cityName, fallbackToDefault = false) {
   const cur = w.current;
   const curDesc = WEATHER_CODES[cur.weather_code] || 'без особых явлений';
   const curWind = (cur.wind_speed_10m / 3.6).toFixed(1);
+  const currentLine = `Сейчас: ${Math.round(cur.temperature_2m)}°C (ощущается как ${Math.round(cur.apparent_temperature)}°C), ${curDesc}, ветер ${curWind} м/с.`;
 
   const cardLines = [
-    `Погода: ${place.name}${place.country ? `, ${place.country}` : ''}`,
-    `Сейчас: ${Math.round(cur.temperature_2m)}°C (ощущается как ${Math.round(cur.apparent_temperature)}°C), ${curDesc}, ветер ${curWind} м/с.\n`,
+    `Погода: ${label}`,
+    `${currentLine}\n`,
     'Прогноз на 3 дня:'
   ];
 
@@ -345,10 +544,9 @@ async function fetchWeatherBundle(cityName, fallbackToDefault = false) {
     cardLines.push(`• ${d}: от ${tMin}° до ${tMax}°C, ${desc}, осадки ${rain}%`);
   }
 
-  // Детальная сводка по частям суток (утро, день, вечер, ночь) для точных ответов на обычные вопросы
   const detailedLines = [
-    `Точные метеоданные Open-Meteo для ${place.name}${place.country ? `, ${place.country}` : ''}:`,
-    `Сейчас: ${Math.round(cur.temperature_2m)}°C (ощущается ${Math.round(cur.apparent_temperature)}°C), ${curDesc}, ветер ${curWind} м/с.`
+    `Точные метеоданные Open-Meteo для ${label}:`,
+    currentLine
   ];
 
   const hTimes = w.hourly?.time || [];
@@ -395,9 +593,21 @@ async function fetchWeatherBundle(cityName, fallbackToDefault = false) {
   }
 
   return {
+    currentLine,
     cardText: cardLines.join('\n'),
     detailedContext: detailedLines.join('\n')
   };
+}
+
+async function fetchWeatherBundle(cityName, fallbackToDefault = false) {
+  let place = await geocodeCity(cityName || DEFAULT_CITY);
+  if (!place && fallbackToDefault && cityName) {
+    place = await geocodeCity(DEFAULT_CITY);
+  }
+  if (!place) return null;
+
+  const label = `${place.name}${place.country ? `, ${place.country}` : ''}`;
+  return fetchWeatherByCoords(place.latitude, place.longitude, label);
 }
 
 async function getWeather(cityName) {
@@ -407,6 +617,8 @@ async function getWeather(cityName) {
   }
   return bundle.cardText;
 }
+
+// --- Telegram API ---
 
 async function callTelegram(token, method, payload) {
   const resp = await fetchWithTimeout(
@@ -432,6 +644,16 @@ async function sendText(token, chatId, text) {
       disable_web_page_preview: true
     });
   }
+}
+
+async function sendVenue(token, chatId, lat, lon, title, address) {
+  await callTelegram(token, 'sendVenue', {
+    chat_id: chatId,
+    latitude: lat,
+    longitude: lon,
+    title: (title || 'Точка на карте').slice(0, 120),
+    address: (address || `${lat.toFixed(5)}, ${lon.toFixed(5)}`).slice(0, 200)
+  });
 }
 
 async function downloadTelegramFile(token, fileId) {
@@ -548,9 +770,11 @@ const HELP_TEXT = [
   '• Разбирать документы PDF, TXT, CSV, JSON, HTML и код (до 10 МБ)',
   '• Понимать голосовые сообщения (и отвечать на них сразу с озвучкой)',
   '• Читать статьи по ссылкам (просто отправьте URL)',
-  '• Понимать контекст через «Ответить» (Reply) на любое сообщение или фото',
+  '• Работать с геопозицией и картами: отправьте точку (скрепка → Геопозиция), а через Reply на неё ищите места рядом (аптека, заправка, кафе, банкомат...)',
   '',
   'Быстрые команды:',
+  '/map <адрес или координаты> — показать точку на карте и ссылки',
+  '/route Откуда - Куда — расстояние, время и ссылки на маршрут (или Reply на геопозицию + /route Куда)',
   '/voice <вопрос> — ответить текстом и голосом',
   '/say <текст> — озвучить текст (работает и через Reply)',
   '/weather [город] — погода сейчас и на 3 дня',
@@ -588,6 +812,7 @@ export default async function handler(req, res) {
 
   const replyMsg = message.reply_to_message;
   const replyText = (replyMsg?.text || replyMsg?.caption || '').trim();
+  const replyLocation = replyMsg?.location || null;
   let userText = (message.text || message.caption || '').trim();
 
   let attachment = getAttachment(message);
@@ -601,6 +826,28 @@ export default async function handler(req, res) {
   }
 
   try {
+    // 1. Пользователь прислал свою геопозицию
+    if (message.location && !userText) {
+      const { latitude: lat, longitude: lon } = message.location;
+      await callTelegram(token, 'sendChatAction', { chat_id: chatId, action: 'find_location' });
+
+      const [address, weather] = await Promise.all([
+        reverseGeocode(lat, lon),
+        fetchWeatherByCoords(lat, lon, 'ваша точка').catch(() => null)
+      ]);
+
+      const lines = [
+        `Координаты: ${lat.toFixed(6)}, ${lon.toFixed(6)}`,
+        address ? `Адрес: ${address}` : 'Адрес: не удалось определить точный адрес',
+        weather ? `\nПогода в этой точке:\n${weather.currentLine}` : '',
+        `\n${buildPointLinks(lat, lon)}`,
+        '\nПодсказка: нажмите «Ответить» на это сообщение с геопозицией и напишите, что найти рядом (например: аптека, заправка, кафе, банкомат) — или /route Куда, чтобы построить маршрут отсюда.'
+      ].filter(Boolean);
+
+      await sendText(token, chatId, lines.join('\n'));
+      return res.status(200).json({ ok: true });
+    }
+
     if (userText === '/start' || userText === '/help') {
       await sendText(token, chatId, `${HELP_TEXT}\n\nВаш ID чата: ${chatId}`);
       return res.status(200).json({ ok: true });
@@ -608,6 +855,131 @@ export default async function handler(req, res) {
 
     if (userText === '/id') {
       await sendText(token, chatId, `Ваш ID чата: ${chatId}`);
+      return res.status(200).json({ ok: true });
+    }
+
+    // 2. Команда /map <адрес или координаты>
+    if (/^\/map\b/i.test(userText)) {
+      const query = userText.replace(/^\/map\b/i, '').trim() || replyText;
+      if (!query) {
+        await sendText(token, chatId, 'Укажите адрес или координаты после /map.\nПример: /map Оренбург, Советская 1\nИли: /map 51.768, 55.097');
+        return res.status(200).json({ ok: true });
+      }
+      await callTelegram(token, 'sendChatAction', { chat_id: chatId, action: 'find_location' });
+      const point = await geocodeAddress(query);
+      if (!point) {
+        await sendText(token, chatId, `Не удалось найти на карте «${query}». Попробуйте уточнить город и улицу.`);
+        return res.status(200).json({ ok: true });
+      }
+      await sendVenue(token, chatId, point.lat, point.lon, point.title, point.address);
+      await sendText(
+        token,
+        chatId,
+        `Координаты: ${point.lat.toFixed(6)}, ${point.lon.toFixed(6)}\n${buildPointLinks(point.lat, point.lon)}`
+      );
+      return res.status(200).json({ ok: true });
+    }
+
+    // 3. Команда /route Откуда - Куда (или Reply на геопозицию + /route Куда)
+    if (/^\/route\b/i.test(userText)) {
+      const arg = userText.replace(/^\/route\b/i, '').trim();
+      if (!arg) {
+        await sendText(
+          token,
+          chatId,
+          'Укажите маршрут через дефис.\nПример: /route Оренбург - Бузулук\nИли ответьте (Reply) на свою геопозицию: /route Бузулук'
+        );
+        return res.status(200).json({ ok: true });
+      }
+
+      await callTelegram(token, 'sendChatAction', { chat_id: chatId, action: 'find_location' });
+
+      let fromPoint = null;
+      let toPoint = null;
+      const parts = arg.split(/\s*(?:->|—|–|\s-\s|\s+до\s+)\s*/i).filter(Boolean);
+
+      if (parts.length >= 2) {
+        [fromPoint, toPoint] = await Promise.all([
+          geocodeAddress(parts[0]),
+          geocodeAddress(parts.slice(1).join(' '))
+        ]);
+      } else if (replyLocation) {
+        fromPoint = {
+          lat: replyLocation.latitude,
+          lon: replyLocation.longitude,
+          title: 'Ваша геопозиция',
+          address: (await reverseGeocode(replyLocation.latitude, replyLocation.longitude)) || 'Отправленная точка'
+        };
+        toPoint = await geocodeAddress(arg);
+      } else {
+        await sendText(
+          token,
+          chatId,
+          'Разделите начальную и конечную точку дефисом с пробелами: /route Оренбург - Самара\nЛибо ответьте командой /route Куда на свою геопозицию.'
+        );
+        return res.status(200).json({ ok: true });
+      }
+
+      if (!fromPoint || !toPoint) {
+        await sendText(
+          token,
+          chatId,
+          !fromPoint
+            ? 'Не удалось найти начальную точку маршрута. Уточните адрес или город.'
+            : 'Не удалось найти конечную точку маршрута. Уточните адрес или город.'
+        );
+        return res.status(200).json({ ok: true });
+      }
+
+      const route = await getDrivingRoute(fromPoint, toPoint).catch(() => null);
+      const straightKm = (haversineMeters(fromPoint.lat, fromPoint.lon, toPoint.lat, toPoint.lon) / 1000).toFixed(1);
+
+      const lines = [
+        `Маршрут: ${fromPoint.title} → ${toPoint.title}`,
+        route
+          ? `По дорогам: ${formatDistance(route.distanceMeters)}, в пути ~${formatDuration(route.durationSeconds)} (без учёта пробок)`
+          : `По прямой: ${straightKm} км (сервис дорожного расчёта временно недоступен)`,
+        `\nОткрыть с учётом пробок:\n${buildRouteLinks(fromPoint.lat, fromPoint.lon, toPoint.lat, toPoint.lon)}`
+      ];
+
+      await sendText(token, chatId, lines.join('\n'));
+      return res.status(200).json({ ok: true });
+    }
+
+    // 4. Поиск мест рядом через Reply на геопозицию
+    if (replyLocation && userText && !userText.startsWith('/') && !attachment) {
+      await callTelegram(token, 'sendChatAction', { chat_id: chatId, action: 'find_location' });
+      const { latitude: lat, longitude: lon } = replyLocation;
+
+      try {
+        const { places, radius } = await searchNearbyPlaces(lat, lon, userText);
+        if (places.length === 0) {
+          await sendText(
+            token,
+            chatId,
+            `В радиусе ${radius / 1000} км по запросу «${userText}» в базе OpenStreetMap ничего не нашлось.\n\nПосмотреть в Яндекс Картах:\nhttps://yandex.ru/maps/?ll=${lon.toFixed(6)},${lat.toFixed(6)}&z=14&text=${encodeURIComponent(userText)}`
+          );
+          return res.status(200).json({ ok: true });
+        }
+
+        const summary = places.map((p, i) => {
+          const hrs = p.hours ? ` (${p.hours})` : '';
+          return `${i + 1}. ${p.title} — ${formatDistance(p.distance)}\n${p.address}${hrs}`;
+        });
+
+        await sendText(token, chatId, `Ближайшее по запросу «${userText}»:\n\n${summary.join('\n\n')}`);
+
+        for (const p of places.slice(0, 3)) {
+          await sendVenue(token, chatId, p.lat, p.lon, `${p.title} (${formatDistance(p.distance)})`, p.address);
+        }
+      } catch (e) {
+        console.error('Nearby search error:', e.message || e);
+        await sendText(
+          token,
+          chatId,
+          `Сервис поиска OpenStreetMap сейчас перегружен. Вот прямой поиск в Яндекс Картах рядом с точкой:\nhttps://yandex.ru/maps/?ll=${lon.toFixed(6)},${lat.toFixed(6)}&z=14&text=${encodeURIComponent(userText)}`
+        );
+      }
       return res.status(200).json({ ok: true });
     }
 
@@ -644,7 +1016,7 @@ export default async function handler(req, res) {
     }
 
     if (!userText && !attachment) {
-      await sendText(token, chatId, 'Понимаю текст, фото, скриншоты, голосовые, PDF и текстовые файлы. Напишите /help для списка команд.');
+      await sendText(token, chatId, 'Понимаю текст, фото, скриншоты, голосовые, геопозицию, PDF и текстовые файлы. Напишите /help для списка команд.');
       return res.status(200).json({ ok: true });
     }
 
@@ -730,7 +1102,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // Автоматический перехват вопросов про погоду через Open-Meteo (в обход Tavily)
     let weatherContext = '';
     if (!attachment && !urlContext && !forceSearch && mode !== 'translate' && mode !== 'summary' && isWeatherQuery(userText)) {
       try {
