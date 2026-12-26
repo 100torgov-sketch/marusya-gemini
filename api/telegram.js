@@ -70,6 +70,43 @@ async function sendText(token, chatId, text) {
   }
 }
 
+async function downloadTelegramFileBase64(token, fileId) {
+  const infoResp = await fetch(
+    `https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fileId)}`
+  );
+  if (!infoResp.ok) {
+    throw new Error(`getFile failed: ${infoResp.status}`);
+  }
+  const info = await infoResp.json();
+  const filePath = info?.result?.file_path;
+  if (!filePath) {
+    throw new Error('file_path not found');
+  }
+
+  const fileResp = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+  if (!fileResp.ok) {
+    throw new Error(`file download failed: ${fileResp.status}`);
+  }
+  const arrayBuffer = await fileResp.arrayBuffer();
+  return Buffer.from(arrayBuffer).toString('base64');
+}
+
+async function transcribeVoice(base64Audio, mimeType) {
+  const result = await ai.models.generateContent({
+    model: 'gemini-3.5-flash-lite',
+    contents: [
+      {
+        inlineData: {
+          mimeType: mimeType || 'audio/ogg',
+          data: base64Audio
+        }
+      },
+      'Точно расшифруй речь из этого голосового сообщения на языке говорящего. Верни только текст расшифровки без пояснений и кавычек.'
+    ]
+  });
+  return (result.text || '').trim();
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(200).send('Telegram bot webhook is running!');
@@ -87,10 +124,11 @@ export default async function handler(req, res) {
   }
 
   const chatId = message.chat.id;
-  const userText = (message.text || '').trim();
+  let userText = (message.text || '').trim();
+  const voice = message.voice || message.audio;
 
-  if (!userText) {
-    await sendText(token, chatId, 'Пока понимаю только текстовые сообщения.');
+  if (!userText && !voice) {
+    await sendText(token, chatId, 'Пока понимаю только текстовые и голосовые сообщения.');
     return res.status(200).json({ ok: true });
   }
 
@@ -99,7 +137,7 @@ export default async function handler(req, res) {
       await sendText(
         token,
         chatId,
-        `Джарвис на связи. Пишите любые вопросы — отвечу сам или найду свежие данные в интернете.\n\nВаш ID чата: ${chatId}`
+        `Джарвис на связи. Пишите или присылайте голосовые — отвечу сам или найду свежие данные в интернете.\n\nВаш ID чата: ${chatId}`
       );
       return res.status(200).json({ ok: true });
     }
@@ -113,6 +151,22 @@ export default async function handler(req, res) {
       chat_id: chatId,
       action: 'typing'
     });
+
+    // Если пришло голосовое — скачиваем и расшифровываем
+    if (!userText && voice) {
+      if (voice.file_size && voice.file_size > 4 * 1024 * 1024) {
+        await sendText(token, chatId, 'Голосовое слишком большое. Пожалуйста, запишите сообщение покороче (до 1-2 минут).');
+        return res.status(200).json({ ok: true });
+      }
+
+      const base64Audio = await downloadTelegramFileBase64(token, voice.file_id);
+      userText = await transcribeVoice(base64Audio, voice.mime_type || 'audio/ogg');
+
+      if (!userText) {
+        await sendText(token, chatId, 'Не удалось разобрать голосовое сообщение. Попробуйте записать ещё раз.');
+        return res.status(200).json({ ok: true });
+      }
+    }
 
     let webContext = '';
     if (needsSearch(userText)) {
