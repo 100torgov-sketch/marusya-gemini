@@ -20,7 +20,7 @@ export default async function handler(req, res) {
     }
 
     const result = await ai.models.generateContent({
-  model: 'gemini-helium',
+  model: 'gemini-4-hydrogen',
   contents: `Отвечай максимально кратко (1 предложение для голосовой колонки). Вопрос: ${userText}`,
   config: {
     maxOutputTokens: 100
