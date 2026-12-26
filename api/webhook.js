@@ -7,6 +7,8 @@ export default async function handler(req, res) {
     return res.status(200).send('Webhook is running!');
   }
 
+  const start = Date.now();
+
   try {
     const { request, session, version } = req.body;
     const userText = request?.original_utterance || '';
@@ -19,13 +21,17 @@ export default async function handler(req, res) {
       });
     }
 
-    const result = await ai.models.generateContent({
-  model: 'gemini-4-hydrogen',
-  contents: `Отвечай максимально кратко (1 предложение для голосовой колонки). Вопрос: ${userText}`,
-  config: {
-    maxOutputTokens: 100
-  }
-});
+    const timeoutPromise = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('TIMEOUT_2800MS')), 2800)
+    );
+
+    const aiPromise = ai.models.generateContent({
+      model: 'gemini-helium',
+      contents: `Ответь очень кратко, одним предложением, для голосовой колонки: ${userText}`
+    });
+
+    const result = await Promise.race([aiPromise, timeoutPromise]);
+    console.log('OK ms:', Date.now() - start);
 
     const answer = result.text || 'Не удалось получить ответ от нейросети.';
 
@@ -35,9 +41,13 @@ export default async function handler(req, res) {
       version
     });
   } catch (error) {
-    console.error(error);
+    console.error('ERR ms:', Date.now() - start, error.message || error);
+    const msg = error.message === 'TIMEOUT_2800MS'
+      ? 'Нейросеть думает слишком долго, повтори вопрос.'
+      : 'Произошла ошибка при обращении к Gemini.';
+
     return res.status(200).json({
-      response: { text: 'Произошла ошибка при обращении к Gemini.', end_session: false },
+      response: { text: msg, end_session: false },
       session: req.body?.session,
       version: req.body?.version
     });
